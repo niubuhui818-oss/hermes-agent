@@ -21,6 +21,7 @@ from agent.conversation_compression import COMPRESSION_RETRY_CONTEXT_REDUCED_STA
 from agent.fast_mode import fast_mode_unprovisioned, mark_fast_mode_unavailable
 from agent.model_metadata import is_output_cap_error, parse_available_output_tokens_from_error
 from agent.retry_utils import is_zai_coding_overload_error, zai_coding_overload_retry_ceiling
+from agent.api_error_summary import describe_upstream_error_body
 from agent.error_classifier import FailoverReason, classify_api_error
 from agent.message_sanitization import (
     _looks_like_corrupt_image_rejection, _looks_like_image_content_rejection, _messages_carry_images,
@@ -1239,10 +1240,14 @@ def max_retries_exhausted_result(
     if _is_thinking_timeout:
         _vlines(agent, f"   💡 {build_thinking_timeout_guidance(provider=provider, model=model).strip()}")
 
+    # This is the only line that survives max-retries exhaustion, so the upstream's own words
+    # (kept in ``exc.body``, never in ``str(exc)``) belong on it (#upstream-body-logging).
+    _upstream_body = describe_upstream_error_body(api_error)
     logger.error(
-        "%sAPI call failed after %s retries. %s | provider=%s model=%s msgs=%s tokens=~%s",
+        "%sAPI call failed after %s retries. %s | provider=%s model=%s msgs=%s tokens=~%s%s",
         agent.log_prefix, attempts, _final_summary,
         provider, model, len(api_messages), f"{approx_tokens:,}",
+        f" upstream={_upstream_body}" if _upstream_body else "",
     )
     if api_kwargs is not None:
         agent._dump_api_request_debug(api_kwargs, reason="max_retries_exhausted", error=api_error)
@@ -1327,9 +1332,14 @@ def log_api_error_attempt(
     error_msg = str(api_error).lower()
     _error_summary = agent._summarize_api_error(api_error)
     _attempt = f"attempt {retry_count}/{max_retries}" + ("" if retryable else ", not retryable")
+    # ``summary`` is only what the SDK chose to name the error; ``upstream=`` carries the provider's real
+    # words, which it keeps in ``exc.body``. An in-stream failure carries no ``status_code`` at all, so
+    # errors.log would otherwise show a bare "JSON error injected into SSE stream" with no cause.
+    _upstream_body = describe_upstream_error_body(api_error)
     logger.warning(
-        "API call failed (%s) error_type=%s %s summary=%s",
+        "API call failed (%s) error_type=%s %s summary=%s%s",
         _attempt, error_type, agent._client_log_context(), _error_summary,
+        f" upstream={_upstream_body}" if _upstream_body else "",
     )
 
     _provider = getattr(agent, "provider", "unknown")
