@@ -40,6 +40,42 @@ def is_provider_stream_parse_error(error: BaseException) -> bool:
             and any(marker in str(error).lower() for marker in PROVIDER_STREAM_PARSE_MARKERS))
 
 
+def describe_upstream_error_body(error: BaseException, *, limit: int = 500) -> str:
+    """Raw upstream error body for a failed call as a log-safe one-liner (``""`` when absent).
+
+    The provider's own words live in ``exc.body``, not in ``str(exc)``: the openai SDK 1.x raises
+    ``APIError("JSON error injected into SSE stream", body={...})`` for an error event delivered
+    *inside* a 200 SSE stream (OpenRouter's ``Provider returned error`` + ``metadata.raw`` are the
+    canonical shape), so the exception text names a parser artifact while the cause — quota,
+    upstream outage, content filter — sits unread in the body and never reaches errors.log.
+    """
+    current: Any = error
+    for _ in range(5):  # SDKs wrap: the body can be on __cause__/__context__
+        if current is None:
+            break
+        payload = getattr(current, "body", None)
+        if payload is None:
+            payload = getattr(getattr(current, "response", None), "text", None)
+        if isinstance(payload, (dict, list)):
+            text = json.dumps(payload, ensure_ascii=False, default=str)
+        elif isinstance(payload, bytes):
+            text = payload.decode("utf-8", "replace")
+        elif isinstance(payload, str):
+            text = payload
+        else:
+            text = ""
+        text = " ".join(text.split())
+        if text:
+            if len(text) > limit:
+                text = f"{text[:limit]}… (+{len(text) - limit} chars)"
+            return redact_sensitive_text(text)
+        cause = getattr(current, "__cause__", None) or getattr(current, "__context__", None)
+        if cause is None or cause is current:
+            break
+        current = cause
+    return ""
+
+
 # Offline DNS failures are wrapped in a generic "Connection error" by SDKs — inspect the chain.
 _NETWORK_RESOLUTION_MARKERS = (
     "temporary failure in name resolution",
