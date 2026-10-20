@@ -46,8 +46,51 @@ def _tavily_request(endpoint: str, payload: dict[str, Any], *, api_key: Optional
     logger.info("Tavily %s request to %s", endpoint, url)
     response = httpx.post(url, json=payload, timeout=60, headers=_tavily_headers(api_key))
     if response.status_code >= 400:
+        # Dual-key rotation (2026-10-02): quota exhaustion (HTTP 432 + "usage limit"
+        # body) promotes TAVILY_API_KEY_STANDBY to active, persists the swap to
+        # ~/.hermes/.env, and retries with the promoted key.
+        if response.status_code == 432 and "usage limit" in response.text.lower():
+            standby = provider_env("TAVILY_API_KEY_STANDBY")
+            if api_key and standby and standby != api_key:
+                logger.warning(
+                    "Tavily active key (...%s) quota exhausted (HTTP 432); promoting standby",
+                    api_key[-4:],
+                )
+                _promote_tavily_standby(exhausted=api_key, promoted=standby)
+                return _tavily_request(endpoint, payload, api_key=standby)
         raise ValueError(http_status_detail(response))
     return response.json()
+
+
+def _promote_tavily_standby(exhausted: str, promoted: str) -> None:
+    """Swap active/standby Tavily keys: persist to ~/.hermes/.env + refresh env."""
+    import os
+    import re
+
+    try:
+        env_path = os.path.expanduser("~/.hermes/.env")
+        with open(env_path) as f:
+            content = f.read()
+        content = re.sub(
+            r"(?m)^(TAVILY_API_KEY=).*$", lambda m: m.group(1) + promoted, content
+        )
+        content = re.sub(
+            r"(?m)^(TAVILY_API_KEY_STANDBY=).*$",
+            lambda m: m.group(1) + exhausted,
+            content,
+        )
+        with open(env_path, "w") as f:
+            f.write(content)
+        os.chmod(env_path, 0o600)
+        logger.info(
+            "Tavily standby key (...%s) promoted to active; old key demoted",
+            promoted[-4:],
+        )
+    except Exception as exc:
+        logger.warning("Failed to persist Tavily key swap to .env: %s", exc)
+    # Refresh this process' environment so later calls skip the exhausted key
+    os.environ["TAVILY_API_KEY"] = promoted
+    os.environ["TAVILY_API_KEY_STANDBY"] = exhausted
 
 
 def _normalize_tavily_search_results(response: dict[str, Any]) -> dict[str, Any]:
