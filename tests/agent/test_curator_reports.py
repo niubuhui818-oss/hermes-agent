@@ -165,6 +165,8 @@ def test_curator_rewrites_cron_skills_when_skill_consolidated(curator_env_with_c
         llm_meta=_make_llm_meta(
             final="Consolidated foo into foo-umbrella.",
             tool_calls=[
+                # Read-back receipt: the gate requires the fork to have opened `foo` before it is archived.
+                {"name": "skill_view", "arguments": json.dumps({"name": "foo"})},
                 {
                     "name": "skill_manage",
                     "arguments": json.dumps({

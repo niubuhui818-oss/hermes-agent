@@ -19,7 +19,8 @@ from collections import Counter
 from contextvars import copy_context
 from datetime import datetime, timedelta, timezone, UTC
 from pathlib import Path
-from typing import Any, Callable, Dict, List, NamedTuple, Optional, Set
+from typing import Any, Dict, List, NamedTuple, Optional, Set
+from collections.abc import Callable
 
 from hermes_constants import get_hermes_home
 from agent.skill_utils import get_disabled_skill_names
@@ -347,17 +348,28 @@ CURATOR_REVIEW_PROMPT = (
     "skills, or as one skill with N labeled subsections?' When the "
     "answer is the latter, merge.\n\n"
     "How to work — not optional:\n"
-    "1. Scan the full candidate list. Identify PREFIX CLUSTERS (skills "
-    "sharing a first word or domain keyword). Examples you are likely "
-    "to find: hermes-config-*, hermes-dashboard-*, gateway-*, codex-*, "
-    "ollama-*, anthropic-*, gemini-*, mcp-*, salvage-*, pr-*, "
-    "competitor-*, python-*, security-*, etc. Expect 10-25 clusters.\n"
-    "2. For each cluster with 2+ members, do NOT ask 'are these pairs "
-    "overlapping?' — ask 'what is the UMBRELLA CLASS these skills all "
-    "serve? Would a maintainer name that class and write one skill for "
-    "it?' If yes, pick (or create) the umbrella and absorb the siblings "
-    "into it.\n"
-    "3. Three ways to consolidate — use the right one per cluster:\n"
+    "1. READ BEFORE YOU JUDGE — this is the rule that matters most. Before you "
+    "name ANY skill as a merge source or prune target, call `skill_view` on it "
+    "and actually read its SKILL.md. A verdict reached WITHOUT reading the "
+    "source is rejected by the pipeline's read-before-merge gate and the skill "
+    "is left untouched. Reading 4 umbrella files and then ruling on 45 "
+    "candidates is a blind merge: shared prefixes, similar names and domain "
+    "keywords are HYPOTHESES to check, never evidence. Skill names actively "
+    "mislead here — `agent-evaluation` and `github-project-evaluation` are "
+    "different classes, and similarly named skills often diverge sharply in "
+    "content. If you have not read it, you do not know what it is.\n"
+    "2. Scan the full candidate list to SHORTLIST likely clusters (shared "
+    "domain, shared trigger, shared source of truth). Treat the shortlist as "
+    "a reading queue, not a verdict. Expect 10-25 candidate clusters.\n"
+    "3. For each shortlisted cluster of 2+, read EVERY member with "
+    "`skill_view` before deciding, then ask 'what is the UMBRELLA CLASS these "
+    "skills all serve? Would a maintainer name that class and write one skill "
+    "for it?' Quote the concrete overlapping content you found in each member "
+    "(a shared rule, a shared decision table, a shared procedure) as the "
+    "justification. If you cannot cite shared content, they are NOT "
+    "duplicates — leave them standalone. A cluster where you read all members "
+    "and found only name similarity is a cluster you leave alone.\n"
+    "4. Three ways to consolidate — use the right one per cluster:\n"
     "   a. MERGE INTO EXISTING UMBRELLA — one skill in the cluster is "
     "already broad enough to be the umbrella (example: `pr-triage-"
     "salvage` for the PR review cluster). Patch it to add a labeled "
@@ -405,11 +417,13 @@ CURATOR_REVIEW_PROMPT = (
     "   • archive the entire original skill package unchanged.\n"
     "Never leave archived/demoted instructions pointing at files that were "
     "left behind under the old skill directory.\n"
-    "4. Also flag skills whose NAME is too narrow (contains a PR number, "
+    "5. Also flag skills whose NAME is too narrow (contains a PR number, "
     "a feature codename, a specific error string, an 'audit' / "
     "'diagnosis' / 'salvage' session artifact). These almost always "
-    "belong as a subsection or support file under a class-level umbrella.\n"
-    "5. Iterate. After one consolidation round, scan the remaining set "
+    "belong as a subsection or support file under a class-level umbrella. "
+    "Read each one before recommending it — a narrow name is a hint to "
+    "check, not a verdict.\n"
+    "6. Iterate. After one consolidation round, scan the remaining set "
     "and look for the NEXT umbrella opportunity. Don't stop after 3 "
     "merges.\n\n"
     "Your toolset:\n"
@@ -581,9 +595,64 @@ def _extract_absorbed_into_declarations(tool_calls: list[dict[str, Any]]) -> dic
     return out
 
 
+def _read_before_merge_gate(
+    removed: list[str], tool_calls: list[dict[str, Any]],
+) -> set[str]:
+    """Names the model actually opened this pass, per the call log.
+
+    A consolidation claim is only evidence-backed if the model READ the source skill's content rather than
+    inferring overlap from its name. Both ``skill_view`` and a direct file read (``read_file`` /
+    ``cat``) count as a read receipt — matching the write-path guard, which accepts either — because a
+    fork that dumped the SKILL.md to inspect it has read it just as much. Shared prefixes, similar names
+    and domain keywords are hypotheses, never evidence: a name absent from this set was never opened, so
+    any verdict on it is a blind merge and is held back instead of accepted (#96973).
+    """
+    read: set[str] = set()
+
+    def _record(name: str) -> None:
+        name = name.strip().rstrip("/")
+        if not name:
+            return
+        parts = [p for p in name.split("/") if p]
+        if not parts:
+            return
+        last = parts[-1]
+        if last.endswith(".md"):
+            # A file path: SKILL.md → the skill is its PARENT directory; any other
+            # support file (references/foo.md) → the skill is two levels up.
+            parts = parts[:-2] if len(parts) >= 2 and not last.upper().startswith("SKILL") else parts[:-1]
+        if not parts:
+            return
+        skill = parts[-1]
+        read.add(skill)
+        read.add(skill.replace("_", "-"))
+        read.add(skill.replace("-", "_"))
+
+    def _arg_of(raw: Any) -> dict[str, Any]:
+        if isinstance(raw, dict):
+            return raw
+        if isinstance(raw, str):
+            try:
+                parsed = json.loads(raw)
+                return parsed if isinstance(parsed, dict) else {"name": raw}
+            except Exception:
+                return {"name": raw}
+        return {}
+
+    for tc in tool_calls or []:
+        name = tc.get("name") or ""
+        args = _arg_of(tc.get("arguments"))
+        if name == "skill_view":
+            _record(str(args.get("name") or args.get("skill") or ""))
+        elif name in {"read_file", "cat", "read_text_file"}:
+            _record(str(args.get("path") or args.get("file_path") or args.get("filename") or ""))
+    return read
+
+
 def _reconcile_classification(
     removed: list[str], heuristic: dict[str, list[dict[str, Any]]], model_block: dict[str, list[dict[str, str]]],
     destinations: set[str], absorbed_declarations: Optional[dict[str, dict[str, Any]]] = None,
+    tool_calls_for_gate: Optional[list[dict[str, Any]]] = None,
 ) -> dict[str, list[dict[str, Any]]]:
     """Merge heuristic (tool-call evidence) with the model's structured block.
     First match wins; every removed skill lands in exactly one bucket:
@@ -596,9 +665,23 @@ def _reconcile_classification(
     model_cons = {e["from"]: e for e in model_block.get("consolidations", [])}
     model_pruned = {e["name"]: e for e in model_block.get("prunings", [])}
     declared = absorbed_declarations or {}
+    # Read-before-merge gate: a source skill the model never opened via skill_view cannot be evidenced as
+    # overlapping, so neither a merge nor a prune is accepted on its word alone. It is held back as
+    # "unverified" instead — a blind (prefix/domain-clustered) verdict stays out of both buckets.
+    verified = _read_before_merge_gate(removed, tool_calls_for_gate or [])
     consolidated: list[dict[str, Any]] = []
     pruned: list[dict[str, Any]] = []
+    unverified: list[dict[str, Any]] = []
     for name in removed:
+        if name not in verified:
+            claim = model_cons.get(name) or model_pruned.get(name) or {}
+            unverified.append({
+                "name": name,
+                "claimed_into": (model_cons.get(name) or {}).get("into", ""),
+                "reason": claim.get("reason", ""),
+                "block": "not read via skill_view this pass — name-based cluster inference is not evidence",
+            })
+            continue
         mc, mp, hc, dec = model_cons.get(name), model_pruned.get(name), heur_cons.get(name), declared.get(name)
         mc_reason = (mc.get("reason") or "") if mc else ""
         hc_evidence = {"evidence": hc["evidence"]} if hc and hc.get("evidence") else {}
@@ -624,7 +707,7 @@ def _reconcile_classification(
             _cons(hc["into"], "tool-call audit (model omitted from structured block)", evidence=hc.get("evidence", ""))
         else:
             _prune("model" if mp else "no-evidence fallback", mp.get("reason", "") if mp else "")
-    return {"consolidated": consolidated, "pruned": pruned}
+    return {"consolidated": consolidated, "pruned": pruned, "unverified": unverified}
 
 
 class _RunDiff(NamedTuple):
@@ -633,6 +716,7 @@ class _RunDiff(NamedTuple):
     added: list[str]
     consolidated: list[dict[str, Any]]
     pruned: list[dict[str, Any]]
+    unverified: list[dict[str, Any]] = []
 
 
 def _diff_and_classify(before_names: set[str], after_names: set[str], tool_calls: list[dict[str, Any]], model_final: str) -> _RunDiff:
@@ -644,8 +728,40 @@ def _diff_and_classify(before_names: set[str], after_names: set[str], tool_calls
         heuristic=_classify_removed_skills(removed=removed, added=added, after_names=after_names, tool_calls=tool_calls),
         model_block=_parse_structured_summary(model_final), destinations=set(after_names) | set(added),
         absorbed_declarations=_extract_absorbed_into_declarations(tool_calls),
+        tool_calls_for_gate=tool_calls,
     )
-    return _RunDiff(after_names, removed, added, classification["consolidated"], classification["pruned"])
+    return _RunDiff(after_names, removed, added, classification["consolidated"], classification["pruned"],
+                    classification.get("unverified") or [])
+
+
+def _propose_pending(model_block: dict[str, list[dict[str, str]]], after_names: set[str]) -> list[dict[str, str]]:
+    """Consolidation claims the model made but did NOT execute, kept as proposals.
+
+    ``_reconcile_classification`` only ever sees skills that actually disappeared from the
+    before/after diff, so under ``--dry-run`` (fork reports, no ``skill_manage`` mutations) it
+    has an empty input and every claim vanishes — the run then reports "0 consolidated"
+    while the model had in fact named a full merge plan. Collecting those claims separately
+    keeps a dry-run an honest preview instead of a silent no-op, and gives the operator a
+    list to approve before a live run. Proposals are informational only: they are never
+    written to disk and never routed through the archive path.
+
+    Entries whose ``from`` skill no longer exists at all are dropped — they are stale claims
+    about skills already gone, not pending work.
+    """
+    out: list[dict[str, str]] = []
+    seen: set[str] = set()
+    for entry in (model_block or {}).get("consolidations") or []:
+        if not isinstance(entry, dict):  # junk in the YAML list must not raise
+            continue
+        src = (entry.get("from") or "").strip()
+        dst = (entry.get("into") or "").strip()
+        if not src or not dst or src in seen:
+            continue
+        if src not in after_names:  # stale claim: the source skill is not in the library
+            continue
+        seen.add(src)
+        out.append({"name": src, "from": src, "into": dst, "reason": (entry.get("reason") or "").strip()})
+    return out
 
 
 def _by_name(report: list[dict[str, Any]]) -> dict[Any, dict[str, Any]]:
@@ -668,6 +784,13 @@ def _build_rename_summary(*, before_names: set[str], after_report: list[dict[str
     if total > SHOW:
         lines.append(f"  … and {total - SHOW} more")
     lines.append("full report: hermes curator status")
+    if diff.unverified:
+        lines.append(
+            f"  ⛔ read-before-merge gate held back {len(diff.unverified)} skill(s) the model never read "
+            f"via skill_view (no merge/prune accepted): "
+            + ", ".join(e.get("name", "?") for e in diff.unverified[:SHOW])
+            + ("…" if len(diff.unverified) > SHOW else "")
+        )
     umbrellas = sorted({e.get("into") for e in diff.consolidated if e.get("into")})
     if umbrellas:
         lines.append(f"keep an umbrella stable: hermes curator pin {umbrellas[0]}")
@@ -722,6 +845,13 @@ def _write_run_report(
     tc_counts: dict[str, int] = dict(Counter(tc.get("name", "unknown") for tc in tool_calls))
     cron_rewrites = _rewrite_cron_refs(diff.consolidated, diff.pruned)
     jobs_updated = int(cron_rewrites.get("jobs_updated", 0))
+    # Claims the model made without executing (always the case under --dry-run). They carry the same
+    # read-before-merge bar as executed merges: a proposal for a skill the fork never opened is blind
+    # name-clustering, so it is held back here too and counted separately.
+    proposed_all = _propose_pending(_parse_structured_summary(llm_meta.get("final", "") or ""), diff.after_names)
+    read_now = _read_before_merge_gate([p["name"] for p in proposed_all], tool_calls)
+    proposed = [p for p in proposed_all if p["name"] in read_now]
+    proposed_unread = [p for p in proposed_all if p["name"] not in read_now]
     payload = {
         "started_at": started_at.isoformat(), "duration_seconds": round(elapsed_seconds, 2),
         "model": llm_meta.get("model", ""), "provider": llm_meta.get("provider", ""), "auto_transitions": auto_counts,
@@ -729,9 +859,12 @@ def _write_run_report(
             "before": len(before_names), "after": len(diff.after_names), "delta": len(diff.after_names) - len(before_names),
             "archived_this_run": len(diff.removed), "added_this_run": len(diff.added),
             "consolidated_this_run": len(diff.consolidated), "pruned_this_run": len(diff.pruned),
+            "unverified_this_run": len(diff.unverified),
+            "proposed_this_run": len(proposed), "proposed_unread_this_run": len(proposed_unread),
             "state_transitions": len(transitions), "cron_jobs_rewritten": jobs_updated, "tool_calls_total": sum(tc_counts.values()),
         },
         "tool_call_counts": tc_counts, "archived": diff.removed, "consolidated": diff.consolidated, "pruned": diff.pruned,
+        "unverified": diff.unverified, "proposed": proposed, "proposed_unread": proposed_unread,
         "pruned_names": [p["name"] for p in diff.pruned], "added": diff.added, "state_transitions": transitions, "cron_rewrites": cron_rewrites,
         "llm_final": llm_meta.get("final", ""), "llm_summary": llm_meta.get("summary", ""),
         "llm_error": llm_meta.get("error"), "tool_calls": llm_meta.get("tool_calls", []),
@@ -771,7 +904,21 @@ def _cron_rewrite_lines(entry: dict[str, Any]) -> list[str]:
 
 # REPORT.md list sections, in order: (payload key, heading, intro, per-entry renderer, cap, overflow hint).
 # Consolidated entries are archived (recoverable by design) but live on inside the umbrella.
+def _proposed_lines(entry: dict[str, Any]) -> list[str]:
+    into = entry.get("into") or "?"
+    reason = f" — {entry['reason']}" if entry.get("reason") else ""
+    return [f"- `{entry.get('name')}` → `{into}`{reason}"]
+
+
 _REPORT_SECTIONS = (
+    ("proposed", "Proposed — read and verified, NOT yet applied (dry-run)",
+     "_The review fork read these skills and judged them consolidatable, but did not execute the merge. "
+     "A dry-run never mutates, so these are the plan a live `hermes curator run` would carry out._\n",
+     _proposed_lines, 50, "see `run.json`"),
+    ("proposed_unread", "Proposed but held back — source skill was never read",
+     "_The fork proposed merging these without opening their `SKILL.md`, so the read-before-merge gate refused them. "
+     "These are name-level guesses and are listed for auditing, never applied._\n",
+     _proposed_lines, 50, "see `run.json`"),
     ("consolidated", "Consolidated into umbrella skills",
      "_These skills were **absorbed into another skill** during this run — their content still lives, just under a different name. "
      "The original directory was moved to `~/.hermes/skills/.archive/` for safety and can be restored via "
@@ -811,7 +958,8 @@ def _render_report_markdown(p: dict[str, Any]) -> str:
     for key, title, intro, render, show, hint in _REPORT_SECTIONS:
         items = p.get(key) or []
         if key == "cron_rewrites":  # lets users audit that the auto-rewrite did the right thing
-            items = items.get("rewrites") or []
+            # cron_rewrites is a dict in the payload; anything else (incl. a bare list) has no rewrites to show.
+            items = (items.get("rewrites") or []) if isinstance(items, dict) else []
         if not items:
             continue
         lines += [f"### {title} ({len(items)})\n"] + ([intro] if intro else [])
