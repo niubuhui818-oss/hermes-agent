@@ -736,7 +736,11 @@ class TurnRunner(GatewayTurnProgressMixin, GatewaySessionAgentMixin):
                 fut = self._schedule(
                     adapter.send_exec_approval(
                         chat_id=ctx._status_chat_id, command=cmd, session_key=ctx.session_key or "",
-                        description=desc, metadata=ctx._status_thread_metadata,
+                        # `is_approval_prompt` so Telegram's "important" mode does NOT mark this card
+                        # `disable_notification` (a muted card rings no bell and nobody answers it).
+                        # Never `notify` — A2A reads that as the turn-final reply.
+                        description=desc,
+                        metadata={**(ctx._status_thread_metadata or {}), "is_approval_prompt": True},
                         request_id=approval_data.get("request_id"), **flags,
                     ),
                     "send_exec_approval scheduling error",
@@ -750,6 +754,7 @@ class TurnRunner(GatewayTurnProgressMixin, GatewaySessionAgentMixin):
                     register_timeout_notice(
                         self, approval_data, command=cmd,
                         card_message_id=getattr(fut.result(timeout=0), "message_id", None))
+                    self._start_approval_nag(approval_data, cmd)
                     return
                 if outcome == "ambiguous":
                     # Timeout ≠ failure: the card may have posted with a late ack. The prompt
@@ -809,8 +814,62 @@ class TurnRunner(GatewayTurnProgressMixin, GatewaySessionAgentMixin):
                 # No card to edit on the text path: the prompt has no buttons to drop and carries
                 # the /approve instructions, so the timeout notice is posted as a new message.
                 register_timeout_notice(self, approval_data, command=cmd, card_message_id=None)
+                self._start_approval_nag(approval_data, cmd)
         except Exception as e:
             logger.error("Failed to send approval request: %s", e)
+
+    def _start_approval_nag(self, approval_data: dict, command: str) -> None:
+        """Re-post a reminder every 45s while this approval is still unanswered.
+
+        Approval cards used to time out in silence (the card itself went out muted, and nothing
+        repeated it), so a prompt nobody noticed read as "the agent just stopped". The reminder is a
+        plain message marked ``is_approval_prompt`` — never ``notify``, which A2A reads as the
+        turn-final reply — so Telegram's "important" mode rings/vibrates it.
+        """
+        from gateway.run import _interim_metadata
+        from tools.approval import list_gateway_approvals
+
+        ctx = self._ctx
+        adapter = ctx._status_adapter
+        session_key = ctx.session_key or ""
+        try:
+            raw_budget = approval_data.get("timeout")
+            budget = float(raw_budget) if raw_budget is not None else 180.0
+        except (TypeError, ValueError):
+            budget = 180.0
+        if budget <= 0:
+            return  # no window to remind inside
+        snippet = " ".join(str(command or "").split())
+        if len(snippet) > 80:
+            snippet = snippet[:77] + "…"
+
+        async def _nag() -> None:
+            deadline = time.monotonic() + budget
+            while time.monotonic() < deadline:
+                await asyncio.sleep(45)
+                if not list_gateway_approvals(session_key):
+                    return  # answered / withdrawn / timed out — stop nagging
+                body = f"⏰ 仍在等你批准：{snippet}\n点上方卡片的按钮，或回复 /approve"
+                metadata = _interim_metadata(
+                    {**(ctx._status_thread_metadata or {}), "is_approval_prompt": True})
+                try:
+                    await adapter.send(ctx._status_chat_id, body, metadata=metadata)
+                except Exception:
+                    logger.debug("approval nag send failed", exc_info=True)
+                    return
+
+        def _run() -> None:
+            try:
+                asyncio.run(_nag())
+            except Exception:  # a nag must never take the turn down with it
+                logger.debug("approval nag loop crashed", exc_info=True)
+
+        # Own daemon thread, own loop: this runs from a sync notify path where callers may block on
+        # ``_schedule(...).result()`` (tests substitute a synchronous run), so scheduling the nag
+        # there would stall the turn for the whole approval budget.
+        thread = threading.Thread(target=_run, name="approval-nag", daemon=True)
+        self._approval_nag_thread = thread
+        thread.start()
 
     # ── run_sync phases ─────────────────────────────────────────────────────────────────────
 

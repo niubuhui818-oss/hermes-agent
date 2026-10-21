@@ -111,8 +111,11 @@ def test_timeout_edits_the_card_to_say_the_command_did_not_run(pending_entry, tm
     assert message_id == "card-1"
     assert "NOT run" in content and "5 minutes" in content
     assert adapter.sends == [], "an editable card needs no extra message"
-    # ``notify`` is A2A's turn-final marker; an approval card must not carry it (#132516).
-    assert adapter.card_metadata == [{"thread_id": "t1"}]  # no notify: A2A's turn-final marker
+    # `notify` is A2A's turn-final marker; an approval card must not carry it (#132516).
+    # Local patch: the card also ships `is_approval_prompt`, else Telegram's "important" mode
+    # mutes it (disable_notification=True) and an unnoticed prompt reads as a stalled agent.
+    assert adapter.card_metadata == [{"thread_id": "t1", "is_approval_prompt": True}]
+    assert not any((m or {}).get("notify") for m in adapter.card_metadata)
 
 
 def test_prompt_carries_request_identity(pending_entry):
