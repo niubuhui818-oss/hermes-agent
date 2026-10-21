@@ -37,6 +37,11 @@ def curator_env(tmp_path, monkeypatch):
     yield curator
 
 
+def _read_receipt(*names):
+    """Read-back receipts the read-before-merge gate requires: the fork must open every skill it removes."""
+    return [{"name": "skill_view", "arguments": json.dumps({"name": n})} for n in names]
+
+
 def test_classify_consolidated_via_write_file_evidence(curator_env):
     """skill_manage write_file on umbrella references/<removed>.md = consolidated."""
     result = curator_env._classify_removed_skills(
@@ -110,7 +115,7 @@ def test_report_md_splits_consolidated_and_pruned_sections(curator_env):
             "model": "m",
             "provider": "p",
             "error": None,
-            "tool_calls": [
+            "tool_calls": _read_receipt("absorbed-skill", "dead-skill") + [
                 {
                     "name": "skill_manage",
                     "arguments": json.dumps({
@@ -244,7 +249,7 @@ def test_reconcile_model_block_visible_in_full_report(curator_env):
             "model": "m",
             "provider": "p",
             "error": None,
-            "tool_calls": [
+            "tool_calls": _read_receipt("anthropic-api", "stale-thing") + [
                 {"name": "skill_manage", "arguments": _json.dumps({
                     "action": "create",
                     "name": "llm-providers",
@@ -344,6 +349,7 @@ def test_reconcile_absorbed_into_beats_everything_else(curator_env):
         absorbed_declarations={
             "pr-review-format": {"into": "hermes-agent-dev", "declared": True},
         },
+        tool_calls_for_gate=_read_receipt("pr-review-format"),
     )
     assert len(out["consolidated"]) == 1
     assert out["pruned"] == []
@@ -379,6 +385,7 @@ def test_reconcile_mixed_declarations_and_legacy_calls(curator_env):
             "declared-cons": {"into": "umbrella-b", "declared": True},
             "declared-prune": {"into": "", "declared": True},
         },
+        tool_calls_for_gate=_read_receipt("declared-cons", "declared-prune", "legacy-cons", "legacy-prune"),
     )
     cons_by_name = {e["name"]: e for e in out["consolidated"]}
     pruned_by_name = {e["name"]: e for e in out["pruned"]}
@@ -427,7 +434,7 @@ def test_rename_summary_mixed_consolidation_and_pruning(curator_env):
     result = curator_env._build_rename_summary(
         before_names={"merge-me", "drop-me", "umbrella"},
         after_report=[{"name": "umbrella", "state": "active"}],
-        tool_calls=[
+        tool_calls=_read_receipt("merge-me", "drop-me") + [
             {
                 "name": "skill_manage",
                 "arguments": json.dumps({
