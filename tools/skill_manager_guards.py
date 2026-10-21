@@ -60,7 +60,18 @@ def mark_background_review_skill_read(path: Path) -> None:
         return
     if (marks := _background_review_read_paths.get()) is None:
         _background_review_read_paths.set(marks := _BackgroundReviewReadMarks())
-    marks.add(_resolved_str(path))
+    resolved = _resolved_str(path)
+    marks.add(resolved)
+    # Dual-granularity receipts: callers disagree on what "read the skill" means —
+    # skills_tool.skill_view marks the SKILL.md FILE, while file_tools, tests and the
+    # read-before-delete guard use the bare skill DIRECTORY (the write guard queries
+    # <dir>/SKILL.md). Record BOTH forms so every consumer matches. (#96973 replay loop:
+    # file-only marks dead-ended every verified consolidation into a same-args retry halt.)
+    p = Path(resolved)
+    if p.name == "SKILL.md":
+        marks.add(_resolved_str(p.parent))
+    else:
+        marks.add(_resolved_str(p / "SKILL.md"))
 
 
 def _background_review_has_read(path: Path) -> bool:
@@ -261,6 +272,39 @@ def _background_review_preflight(action: str, name: str) -> Optional[dict[str, A
     from tools import skill_manager_tool as _smt
     existing = _smt._find_skill(name)
     return _background_review_delete_guard(name, existing["path"]) if existing else None
+
+
+def _curator_read_before_delete_guard(
+    name: str, absorbed_into: Optional[str],
+) -> Optional[dict[str, Any]]:
+    """Fail closed when the consolidation pass archives a skill it never actually read.
+
+    ``_background_review_read_before_write_guard`` enforces read-before-WRITE, but archiving is a
+    delete: it removes a whole skill package without ever writing its content anywhere. A review fork
+    could therefore merge or prune a skill purely on the basis of its NAME — the "blind merge" failure
+    mode (read 4 umbrella files, rule on 45 candidates by prefix/domain clustering) — and the guard
+    never fired because no write occurred.
+
+    The read receipt is the ``skill_view`` call recorded by
+    ``mark_background_review_skill_read`` during this same review turn. If the fork has not opened the
+    skill it is about to archive, the overlap claim is unverifiable, so refuse and keep it active.
+    A consolidation that legitimately read its sources is unaffected. (See #96973.)
+    """
+    if not _is_background_review():
+        return None
+    from tools import skill_manager_tool as _smt
+    existing = _smt._find_skill(name)
+    if not existing:
+        return None  # nothing to archive; the delete path reports the missing skill itself
+    if _background_review_has_read(existing["path"]):
+        return None
+    return _refusal(
+        f"Refusing background curator archive of skill '{name}': the current SKILL.md has not been "
+        f"loaded in this review turn, so the claim that it overlaps "
+        f"{'umbrella ' + repr(absorbed_into) if absorbed_into else 'anything else'} is unverified. "
+        f"Call skill_view(name), confirm the shared content, then retry. Name or prefix similarity is "
+        f"not evidence of overlap — keeping '{name}' active.",
+        _read_before_write_required=True)
 
 
 def _curator_consolidation_delete_guard(

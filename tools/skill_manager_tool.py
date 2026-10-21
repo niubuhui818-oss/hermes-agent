@@ -29,7 +29,8 @@ from agent.skill_utils import (
     SKILL_PROMPT_DESC_LIMIT)
 from tools.skill_manager_guards import (
     _background_review_delete_guard, _background_review_preflight, _background_review_read_before_write_guard,
-    _containing_skills_root, _curator_consolidation_delete_guard, _is_path_redirect, _pinned_guard,
+    _containing_skills_root, _curator_consolidation_delete_guard, _curator_read_before_delete_guard,
+    _is_path_redirect, _pinned_guard,
     _validate_delete_target, _is_background_review, _refusal as _err)
 from tools.skill_manager_batch import (
     _PATCH_EITHER_OR, _PATCH_NEEDS_NEW_STRING, _PATCH_NEEDS_OLD_STRING, _op_shape_error, _skill_manage_batch)
@@ -579,6 +580,10 @@ def _delete_skill(name: str, absorbed_into: Optional[str] = None) -> dict[str, A
     "<skill>" = absorbed into that umbrella, which must exist (so the model can't claim one)."""
     skill_dir, guard = _locate_for_write(name, "delete")
     if guard := guard or _curator_consolidation_delete_guard(name, absorbed_into):
+        return guard
+    # Read-before-archive: archiving never writes content anywhere, so the read-before-write guard never
+    # fires for it. Require the fork to have opened the skill it is about to remove (#96973).
+    if guard := guard or _curator_read_before_delete_guard(name, absorbed_into):
         return guard
     if pinned_err := _pinned_guard(name):
         return _err(pinned_err)
