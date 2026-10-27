@@ -28,9 +28,14 @@ def test_approval_card_is_not_muted_with_flag():
 
 
 def test_approval_card_metadata_carries_flag(monkeypatch):
-    """the button card must ship is_approval_prompt (and never notify)."""
+    """the button card must ship is_approval_prompt (and never notify).
+
+    2026-10-27 适配 v0.22.5：上游把审批发送逻辑从 `_approval_notify_sync`
+    拆到了新增的 `_render_approval_sync`（notify 只负责 generation 校验与注册）。
+    真正的 `send_exec_approval(` 调用点因此搬家，测试目标随之改为 `_render_approval_sync`。
+    """
     import inspect
-    src = inspect.getsource(TurnRunner._approval_notify_sync)
+    src = inspect.getsource(TurnRunner._render_approval_sync)
     card = src.split("send_exec_approval(", 1)[1].split("**flags", 1)[0]
     assert '"is_approval_prompt": True' in card
     assert '"notify": True' not in card
