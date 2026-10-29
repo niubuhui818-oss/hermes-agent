@@ -120,8 +120,12 @@ def _smart_approve(command: str, description: str) -> str:
             'via -c flag" but is completely harmless.\n\n'
             "Respond with exactly one word: APPROVE, DENY, or ESCALATE"
         )
+        # max_tokens=32, not 16: a one-word verdict needs ~2 tokens, but some providers emit
+        # DENY with a trailing newline/period and 16 can truncate mid-word (observed: "DEN"
+        # with finish_reason=length). "DEN" is not in _VERDICTS, so it degrades to escalate —
+        # a conservative outcome, but it silently turns a clear DENY into a human prompt.
         response = call_llm(
-            task="approval", temperature=0, max_tokens=16, timeout=smart_timeout,
+            task="approval", temperature=0, max_tokens=32, timeout=smart_timeout,
             messages=[{"role": "system", "content": system_prompt}, {"role": "user", "content": user_prompt}],
             reasoning_config=_verdict_reasoning(),
         )
