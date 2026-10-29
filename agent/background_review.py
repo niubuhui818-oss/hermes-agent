@@ -391,6 +391,20 @@ _MEMORY_ROUTING_BLOCK = (
 _MEMORY_REVIEW_PROMPT = (
     "Review the conversation above and consider saving to memory if appropriate.\n\n"
     "Memory has " + _MEMORY_ROUTING_BLOCK +
+    "BEFORE you write anything: call read_file on ~/.hermes/memories/MEMORY.md (and USER.md for a "
+    "user fact) and read its CURRENT content. The copy in your system prompt was frozen when this "
+    "session started — another session may have edited the file since, so that snapshot is NOT "
+    "evidence that a fact is absent. If the fact is already there, even worded differently, patch "
+    "that entry instead of adding a second one; if the file already says it well enough, write "
+    "nothing.\n\n"
+    "Check the skills before writing an environment fact: if a skill already covers it (a site "
+    "inventory, a parameter table, a procedure, a cookie/session lifetime), update THAT skill with "
+    "skill_manage and leave at most a one-line pointer in MEMORY.md — never a second copy in "
+    "memory.\n\n"
+    "Never write state snapshots into memory: login/session status lists, cookie or token "
+    "lifetimes, IPs, ports, version numbers, SKU/build strings, file sizes, row counts. They rot "
+    "within weeks and belong in a skill. Memory keeps only what stays true for months — rules, "
+    "conventions, pitfalls — plus pointers to where the changing detail lives.\n\n"
     "If something stands out, save it once, in the right store, using the memory tool with the "
     "matching target. If nothing is worth saving, just say 'Nothing to save.' and stop."
 )
