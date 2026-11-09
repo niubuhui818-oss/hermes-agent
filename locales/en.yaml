@@ -854,6 +854,7 @@ gateway:
   moa:
     prepare_failed: "Failed to prepare MoA turn."
     managed_session: "/moa isn't available in this session: safe-mode, config-free, kanban and managed-worker sessions run every turn on their own model. Send the prompt without /moa."
+    usage: "Usage: /moa <prompt>  (runs one prompt through the default MoA preset, then restores your model; pick a preset from the model picker to switch for the session)"
 
   quick_command:
     no_output: "Command returned no output."
