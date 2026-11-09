@@ -125,7 +125,10 @@ def test_prompt_carries_request_identity(pending_entry):
 
     assert adapter.card_request_ids == [pending_entry.data["request_id"]]
     # Platform metadata stays the thread routing only: the relay forwards it verbatim.
-    assert adapter.card_metadata == [{"thread_id": "t1"}]
+    # Local patch: approval cards also carry ``is_approval_prompt`` (the same key upstream sets in
+    # slash_commands.py and run_turn_runner_clarify_delivery.py) so Telegram's "important"
+    # notification mode does not mute the card; thread routing must survive untouched.
+    assert adapter.card_metadata == [{"thread_id": "t1", "is_approval_prompt": True}]
 
 
 @pytest.mark.parametrize("text_fallback", [False, True])
