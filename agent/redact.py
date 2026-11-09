@@ -719,12 +719,27 @@ _URL_BARE_TOKEN_RE = re.compile(
 # ``--network-secret <hex>`` is the motivating case. The keyword must be a whole
 # ``-``/``_``-delimited segment so ``--tokenizer`` does not match ``token``.
 _CLI_SECRET_FLAG_PREFIXED_RE = re.compile(
-    r"(--(?:[A-Za-z0-9]+[-_])*(?:secret|token|passwd|password|api[-_]?key|credential)"
+    # 必须带前缀段（``--network-secret``），整名就是关键字的形式交给上游正则，
+    # 免得把帮助文本里的 ``--secret id=`` / ``--password db_name`` 也吃掉。
+    r"(--(?:[A-Za-z0-9]+[-_])+(?:secret|token|passwd|password|credential)"
     r"(?:[-_][A-Za-z0-9]+)*)"       # flag name
     r"(\s*=\s*|\s+)"                 # separator: ``=`` form or space form
     r"([^\s'\"]+)",                  # value
     re.IGNORECASE,
 )
+
+# A flag whose value is a reference (``$DEPLOY_TOKEN``, ``${DB_PASS}``, ``%TOKEN%``,
+# ``<your-token>``) names where the secret lives instead of carrying it: masking it hides
+# what the caller must set, and upstream's tests assert those stay readable.
+_FLAG_VALUE_REFERENCE_PREFIXES = ("$", "%", "<", "{")
+_FLAG_REFERENCE_WORDS = frozenset({"***", "none", "null", "redacted", "changeme", "xxx"})
+
+
+def _redact_prefixed_flag(m: "re.Match[str]") -> str:
+    value = m.group(3)
+    if value[:1] in _FLAG_VALUE_REFERENCE_PREFIXES or value.casefold() in _FLAG_REFERENCE_WORDS:
+        return m.group(0)
+    return f"{m.group(1)}{m.group(2)}***"
 
 # Bearer token in a URL PATH segment (``wss://host/et-<32hex>``). Only applied when the
 # source is already classified secret-bearing: an arbitrary long path segment in ordinary
@@ -1575,7 +1590,7 @@ def redact_sensitive_text(text: str, *, force: bool = False, code_file: bool = F
     # whole name. This pass covers prefixed flags; runs in both modes — a flag name
     # containing "secret"/"token" is never a source-code fixture.
     if "--" in text:
-        text = _CLI_SECRET_FLAG_PREFIXED_RE.sub(lambda m: f"{m.group(1)}{m.group(2)}***", text)
+        text = _CLI_SECRET_FLAG_PREFIXED_RE.sub(_redact_prefixed_flag, text)
 
     # Relay-URL bearer token in the path (``wss://host/et-<32hex>``). Strict mode only: the
     # caller already established this text came from a secret-bearing file, so a long opaque
