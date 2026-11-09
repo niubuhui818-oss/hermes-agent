@@ -800,6 +800,7 @@ gateway:
     ack_generate: "正在根据项目扫描生成 AGENTS.md…"
   moa:
     prepare_failed: "准备 MoA 回合失败。"
+    usage: "用法：/moa <提示词>  （用默认 MoA 预设跑一条提示词，跑完自动恢复你原来的模型；要让整个会话切到某个预设，请从模型选择器里挑）"
   quick_command:
     no_output: "命令没有返回任何输出。"
     timed_out: "快捷命令超时（30 秒）。"

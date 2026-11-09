@@ -820,6 +820,7 @@ gateway:
 
   moa:
     prepare_failed: "Failed to prepare MoA turn."
+    usage: "Usage: /moa <prompt>  (runs one prompt through the default MoA preset, then restores your model; pick a preset from the model picker to switch for the session)"
 
   quick_command:
     no_output: "Command returned no output."

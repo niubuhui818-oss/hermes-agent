@@ -374,5 +374,13 @@ def decode_moa_turn(message: Any) -> tuple[str, dict[str, Any] | None]:
     return str(payload.get("prompt") or ""), _normalize_preset(payload.get("config") or {})
 
 
+_DEFAULT_MOA_USAGE = (
+    "Usage: /moa <prompt>  (runs one prompt through the default MoA preset, then restores "
+    "your model; pick a preset from the model picker to switch for the session)")
+
+
 def moa_usage() -> str:
-    return "Usage: /moa <prompt>  (runs one prompt through the default MoA preset, then restores your model; pick a preset from the model picker to switch for the session)"
+    """Localized /moa usage line; falls back to English when the catalog lacks the key."""
+    from agent.i18n import t
+    text = t("gateway.moa.usage")
+    return text if text != "gateway.moa.usage" else _DEFAULT_MOA_USAGE
