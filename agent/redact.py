@@ -270,6 +270,38 @@ _CLI_SECRET_ARGV_RE = re.compile(
 
 # Cheap pre-gates: every flag the regexes above can match contains one of these.
 _CLI_SECRET_FLAG_GATE = re.compile(r"-{1,2}[A-Za-z]")
+
+# Prefixed flag names: upstream's ``_CLI_SECRET_FLAG_RE`` matches a WHOLE-name keyword, so
+# ``--network-secret <hex>`` (EasyTier) and ``--wx-token`` leaked verbatim from ps/top dumps.
+# The prefix segment is required so ``--tokenizer`` still does not match ``token``.
+_CLI_SECRET_FLAG_PREFIXED_RE = re.compile(
+    r"(--(?:[A-Za-z0-9]+[-_])+(?:secret|token|passwd|password|credential)"
+    r"(?:[-_][A-Za-z0-9]+)*)"        # flag name, at least one prefix segment
+    r"(\s*=\s*|\s+)"               # separator: ``=`` form or space form
+    r"([^\s'\"]+)",                 # value
+    re.IGNORECASE,
+)
+# A flag whose value is a REFERENCE (``$DEPLOY_TOKEN``, ``${DB_PASS}``, ``%TOKEN%``,
+# ``<your-token>``) names where the secret lives instead of carrying it: masking it hides
+# what the caller must set, and upstream's tests assert those stay readable.
+_FLAG_VALUE_REFERENCE_PREFIXES = ("$", "%", "<", "{")
+_FLAG_REFERENCE_WORDS = frozenset({"***", "none", "null", "redacted", "changeme", "xxx"})
+
+
+def _redact_prefixed_flag(m: "re.Match[str]") -> str:
+    value = m.group(3)
+    if value[:1] in _FLAG_VALUE_REFERENCE_PREFIXES or value.casefold() in _FLAG_REFERENCE_WORDS:
+        return m.group(0)
+    return f"{m.group(1)}{m.group(2)}***"
+
+
+# Bearer token in a URL PATH segment (``wss://host/et-<32hex>``). Only applied when the source
+# is already classified secret-bearing: an arbitrary long path segment in ordinary output is
+# usually a real path (``/commit/<sha>``), so this must not fire globally.
+_URL_PATH_TOKEN_RE = re.compile(
+    r"((?:https?|wss?|ftp)://[^\s/\"']+/)([A-Za-z0-9_-]{24,})(?=[\s\"',;)\]]|$)",
+    re.IGNORECASE,
+)
 _CLI_LOGIN_GATE = re.compile(r"(?:docker|podman|nerdctl)\s+login\b", re.IGNORECASE)
 
 # Lowercase env names: only underscore-boundary forms (``openai_key=``) — NOT
@@ -1310,6 +1342,26 @@ def _redact_json_affixed_key_escaped(m: "re.Match[str]", mask) -> str:
     return f'{m.group(1)}: {m.group(2)}"{mask(m.group(4))}{m.group(2)}"'
 
 
+def _sub_skipping_url_lines(pattern, repl, text: str) -> str:
+    """Apply ``pattern`` to every line that does not carry ``://``.
+
+    The URL gate used to be whole-text: one relay URL anywhere in a dump disabled the
+    lowercase/YAML passes for EVERY line, so ``network_secret = "…"`` printed verbatim as
+    soon as the same output also held ``ET_PEERS=wss://…``. The gate exists so web-URL query
+    params (``?token=``) survive, which is a per-line property.
+    """
+    if "://" not in text:
+        return pattern.sub(repl, text)
+    return "\n".join(line if "://" in line else pattern.sub(repl, line) for line in text.split("\n"))
+
+
+def _map_skipping_url_lines(fn, text: str) -> str:
+    """``_sub_skipping_url_lines`` for a plain function instead of a compiled pattern."""
+    if "://" not in text:
+        return fn(text)
+    return "\n".join(line if "://" in line else fn(line) for line in text.split("\n"))
+
+
 def _redact_assignments(text: str, *, mask_nonreusable: bool = False) -> str:
     """ENV / config / JSON / YAML assignment passes (skipped for code files). Passes
     that would match ``token=``/``key=`` URL params skip ``://`` text (web-URL query
@@ -1322,16 +1374,11 @@ def _redact_assignments(text: str, *, mask_nonreusable: bool = False) -> str:
     mask = _mask_token_nonreusable if mask_nonreusable else _mask_token
     if "=" in text:
         text = redact_cookie_assignments(text, mask)
-        if "://" not in text and _CFG_SECRET_WORD_RE.search(text):  # before the ENV passes: their ``\S+``
-            text = redact_spaced_cfg_assignments(text, mask)        # value stops at a quoted value's space
+        if _CFG_SECRET_WORD_RE.search(text):  # before the ENV passes: their ``\S+``
+            text = _map_skipping_url_lines(lambda t: redact_spaced_cfg_assignments(t, mask), text)  # value stops at a quoted value's space
         _redact_env = _assignment_sub(lambda g: f"{g[0]}={g[1]}{mask(g[2])}{g[1]}", check_keyword=True)
         text = _ENV_ASSIGN_RE.sub(_redact_env, text)
-        if "://" not in text:  # lowercase names would match URL params
-            # Skip URLs — the query string may contain ``token=``/``key=`` params that are intentionally
-            # passed through (see note near the bottom of this function; _redact_strict_url_credentials
-            # handles the opt-in case). The uppercase regex above is all-caps-only, so it never matches URL
-            # params; the lowercase one would (issue #77484).
-            text = _ENV_ASSIGN_LOWER_RE.sub(_redact_env, text)
+        text = _sub_skipping_url_lines(_ENV_ASSIGN_LOWER_RE, _redact_env, text)
         # The keyword pre-gate is exact and matters: _CFG_DOTTED_RE backtracks
         # quadratically on long unbroken [A-Za-z0-9_.\-] runs.
         # Lowercase/dotted config keys (issue #16413). Skip URLs entirely — web-URL query params are
@@ -1341,9 +1388,9 @@ def _redact_assignments(text: str, *, mask_nonreusable: bool = False) -> str:
         # because _CFG_DOTTED_RE backtracks quadratically on long unbroken [A-Za-z0-9_.\-] runs (e.g.
         # base64/hex blobs in compaction payloads); the linear keyword scan prevents that pathological path
         # on secret-free text.
-        if "://" not in text and _CFG_SECRET_WORD_RE.search(text):
-            text = _CFG_DOTTED_RE.sub(_redact_env, text)
-            text = _CFG_ANCHORED_RE.sub(_redact_env, text)
+        if _CFG_SECRET_WORD_RE.search(text):
+            text = _sub_skipping_url_lines(_CFG_DOTTED_RE, _redact_env, text)
+            text = _sub_skipping_url_lines(_CFG_ANCHORED_RE, _redact_env, text)
             text = redact_spaced_cfg_assignments(text, mask)
 
     if ":" in text and '"' in text:
@@ -1368,7 +1415,7 @@ def _redact_assignments(text: str, *, mask_nonreusable: bool = False) -> str:
 
     # YAML after JSON; unwrap scalars before the shared assignment gate so
     # quoted programmatic env lookups retain the same exemption as bare ones.
-    if ":" in text and "://" not in text:
+    if ":" in text:
         def _redact_yaml(m):
             key, sep, value = m.groups()
             quote = value[0] if len(value) >= 2 and value[0] in "\"'" and value[-1] == value[0] else ""
@@ -1386,7 +1433,7 @@ def _redact_assignments(text: str, *, mask_nonreusable: bool = False) -> str:
             if not _should_redact_assignment(key, inner, check_keyword=True):
                 return m.group(0)
             return f"{key}{sep}{quote}{mask(inner)}{quote}"
-        text = _YAML_ASSIGN_RE.sub(_redact_yaml, text)
+        text = _sub_skipping_url_lines(_YAML_ASSIGN_RE, _redact_yaml, text)
     return text
 
 
@@ -1550,6 +1597,16 @@ def redact_credential_shapes(text: str, *, force: bool = False, code_file: bool 
     # gated on code_file: the shape (``--password=`` / ``;AccountKey=``) is unambiguous, and
     # the surfaces that leaked them (approval cards, chat status) run this pass anyway.
     text = _redact_cli_secrets(text, _mask_token_nonreusable if file_read else None)
+    # Prefixed flags (``--network-secret <hex>``) have no KEY=value shape, so none of the
+    # assignment passes catch them; a flag name carrying secret/token/password is never a
+    # source-code fixture, so this runs in both modes.
+    if "--" in text:
+        text = _CLI_SECRET_FLAG_PREFIXED_RE.sub(_redact_prefixed_flag, text)
+    # Relay-URL bearer token in the path (``wss://host/et-<32hex>``). Strict mode only: the
+    # caller already established the source is secret-bearing, so a long opaque path segment
+    # is a credential rather than a route.
+    if secret_file and "://" in text:
+        text = _URL_PATH_TOKEN_RE.sub(lambda m: f"{m.group(1)}***", text)
     # Labelled field dumps (``field password: TYPE = "v"``) are script output, so not code_file-gated (#157615).
     text = redact_labelled_fields(text, _mask_token_nonreusable if file_read else _mask_token,
                                   _key_has_secret_keyword, _has_password_keyword, _should_redact_assignment)
@@ -1645,12 +1702,18 @@ def redact_derived_text(text: object) -> str:
 # to avoid mangling legitimate source/config dumps (``MAX_TOKENS=100``, ``"apiKey": "x"`` fixtures,
 # ``postgresql://{user}`` f-string templates). See issue #43025.
 _ENV_DUMP_COMMANDS = frozenset({"env", "printenv", "set", "export", "declare"})
+# Commands that print OTHER processes' argv. Those dumps carry whatever flags a daemon was
+# started with — ``--network-secret <hex>`` and relay URLs whose path segment is a bearer
+# token — so they need the strict pass even though no file is read.
+_ARGV_DUMP_COMMANDS = frozenset({"ps", "top", "pgrep"})
 
 # Commands that read file contents to stdout, plus the filter readers (``grep``/``awk``/``sed``)
 # the model reaches for on config files. A secret-bearing target (``.env`` per AGENTS.md,
 # a shell rc/profile, Hermes' own ``config.yaml`` where ``hermes mcp add --env`` writes
 # tokens) is a credential dump, so the ENV/YAML assignment pass must run. Arbitrary
 # ``config.yaml`` / source files stay on the code_file path (``MAX_TOKENS: 100``).
+# Tools that recurse by default: their output can hold any file's KEY=value lines.
+_RECURSIVE_READ_COMMANDS = frozenset({"rg", "ag", "ack"})
 _FILE_READ_COMMANDS = frozenset({
     "cat", "head", "tail", "type", "bat", "less", "more", "nl",
     "zcat", "tac", "view", "batcat", "grep", "awk", "sed", "get-content", "gc",
@@ -1695,6 +1758,16 @@ def _is_secret_file_arg(arg: str) -> bool:
         return False
     if parts[-1] in _ENV_FILE_BASENAMES or parts[-1] in _SHELL_RC_BASENAMES:
         return True
+    # Any ``*.env`` basename is env-shaped, not just the ``.env*`` prefix family that
+    # _ENV_FILE_BASENAMES lists: operators name secret-bearing env files ``<service>.env``
+    # (``/etc/easytier/homelab.env``). Missing them silently downgraded every read of those
+    # files to the lenient code_file path.
+    if parts[-1].endswith(".env"):
+        return True
+    # ``*.toml`` service configs hold ``network_secret = "..."`` in plain sight (EasyTier's
+    # ``homelab.toml``); strict mode only masks credential-shaped keys with opaque values.
+    if parts[-1].endswith(".toml"):
+        return True
     if parts[-1] in HOME_CREDENTIAL_FILES or parts[-2:] in ([".aws", "credentials"], [".aws", "config"]):
         return True
     # ``config.yaml`` plus the ``config.yaml.good.<stamp>`` / ``.corrupt.<stamp>`` copies Hermes
@@ -1702,6 +1775,24 @@ def _is_secret_file_arg(arg: str) -> bool:
     if parts[-1] != "config.yaml" and not parts[-1].startswith(("config.yaml.good.", "config.yaml.corrupt.")):
         return False
     return hermes_home or ".hermes" in parts[:-1] or _is_under_hermes_home(path)
+
+
+def _grep_searches_recursively(tokens: list[str]) -> bool:
+    """True if a ``grep`` invocation recurses into directories (``-r``/``-R``/``--recursive``).
+
+    ``grep -r password .`` takes a DIRECTORY as its operand, so ``_is_secret_file_arg`` can never
+    see the ``.env``/``.toml`` basenames the command actually reads — and its output is
+    ``file:content`` lines, so ``a.env:DB_PASSWORD=…`` printed verbatim through the lenient path.
+    Flag scanning stops at ``--`` so a pattern that looks like ``-r`` is not mistaken for the flag.
+    """
+    for arg in tokens[1:]:
+        if arg == "--":
+            return False
+        if arg == "--recursive":
+            return True
+        if len(arg) > 1 and arg[0] == "-" and not arg.startswith("--") and ("r" in arg or "R" in arg):
+            return True
+    return False
 
 
 def _command_reads_secret_file(command: str | None) -> bool:
@@ -1715,6 +1806,12 @@ def _command_reads_secret_file(command: str | None) -> bool:
         if not tokens:
             continue
         reader = tokens[0].rsplit("/", 1)[-1].lower()
+        # A recursive search takes a DIRECTORY, so no operand names the ``.env``/``.toml`` it
+        # actually reads; the output is a secret dump all the same (``a.env:DB_PASSWORD=…``).
+        if reader in _RECURSIVE_READ_COMMANDS:
+            return True
+        if reader == "grep" and _grep_searches_recursively(tokens):
+            return True
         if reader not in _FILE_READ_COMMANDS:
             continue
         positional = [
@@ -1726,6 +1823,18 @@ def _command_reads_secret_file(command: str | None) -> bool:
         if reader in _PATTERN_FIRST_COMMANDS:
             positional = positional[1:]
         if any(_is_secret_file_arg(arg) for arg in positional):
+            return True
+    return False
+
+
+def is_argv_dump_command(command: str | None) -> bool:
+    """True if any pipeline/sequence segment starts with an argv-dump command
+    (``ps``/``top``/``pgrep``). Those print other processes' argv verbatim."""
+    if not command or not isinstance(command, str):
+        return False
+    for seg in _command_segments(command):
+        tokens = seg.split()
+        if tokens and tokens[0].rsplit("/", 1)[-1].lower() in _ARGV_DUMP_COMMANDS:
             return True
     return False
 
@@ -1785,8 +1894,13 @@ def redact_terminal_output(output: str, command: str | None = None, *, force: bo
     code_file=True avoids false positives on source/config dumps."""
     if not output:
         return output
-    secret_file = _command_reads_secret_file(command)
-    code_file = not (secret_file or is_env_dump_command(command))
+    argv_dump = is_argv_dump_command(command)
+    env_dump = is_env_dump_command(command)
+    # ps/top print other processes' argv and env dumps hold relay URLs verbatim: no file is read,
+    # but the same class of secret lands in the output (``--network-secret <hex>``, a relay URL
+    # whose path segment is a bearer token), so they take the strict (secret_file) path.
+    secret_file = _command_reads_secret_file(command) or argv_dump or env_dump
+    code_file = not secret_file
     redacted = redact_sensitive_text(output, force=force, code_file=code_file, secret_file=secret_file)
     # Source-preserving output still gets the Python-repr pass on high-confidence
     # diagnostic lines (pytest ``E   `` introspection, final exception lines): that is
