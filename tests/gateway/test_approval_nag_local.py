@@ -73,7 +73,7 @@ class _Stub:
 @pytest.mark.asyncio
 async def _run_nag(monkeypatch, pending_checks: int, timeout: float):
     """Drive the nag loop with fake sleeps; returns the messages it sent."""
-    import tools.approval as approval_mod
+    import approval.gate as approval_mod  # v0.23.6 moved the gate out of tools.approval
 
     state = {"n": pending_checks}
 
